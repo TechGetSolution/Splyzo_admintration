@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Splyzo Admin Dashboard</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<!-- Login -->
+<section id="loginView" class="login-wrap">
+  <div class="login-card">
+    <div class="logo">Splyzo<span>.</span></div>
+    <p class="muted">Admin Dashboard — building materials marketplace</p>
+    <label>Mobile number</label>
+    <input id="loginPhone" type="tel" maxlength="10" value="9999999999" autocomplete="tel">
+    <label>OTP (demo mode mein 123456)</label>
+    <input id="loginOtp" type="text" maxlength="6" value="123456" inputmode="numeric">
+    <label>Backend API URL</label>
+    <input id="loginApi" type="text" value="http://localhost:4000/api/v1">
+    <button id="loginBtn" class="btn-primary">Login karo</button>
+    <p id="loginMsg" class="muted small"></p>
+    <p class="muted small">Backend band ho to bhi demo data se dashboard khul jayega.</p>
+  </div>
+</section>
+
+<!-- App -->
+<div id="appView" class="app hidden">
+  <aside class="sidebar" id="sidebar">
+    <div class="logo light">Splyzo<span>.</span></div>
+    <nav id="nav">
+      <button data-page="dashboard" class="active">📊 Dashboard</button>
+      <button data-page="suppliers">🏪 Suppliers</button>
+      <button data-page="customers">👥 Customers</button>
+      <button data-page="categories">🗂️ Categories</button>
+      <button data-page="products">📦 Products</button>
+      <button data-page="orders">🧾 Orders</button>
+      <button data-page="quotes">💬 Bulk Quotes</button>
+      <button data-page="payments">💳 Payments</button>
+      <button data-page="settings">⚙️ Settings</button>
+    </nav>
+    <button id="logoutBtn" class="logout">Logout</button>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <button id="menuBtn" class="menu-btn">☰</button>
+      <h1 id="pageTitle">Dashboard</h1>
+      <span id="modeBadge" class="badge">…</span>
+      <span id="adminName" class="muted"></span>
+    </header>
+    <div id="demoBanner" class="banner hidden">⚠️ Backend API se connect nahi hua — demo data dikha raha hai. Backend chalao: <code>cd backend && npm start</code></div>
+    <section id="content"></section>
+  </main>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>
