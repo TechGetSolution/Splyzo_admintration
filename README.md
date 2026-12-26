@@ -1,76 +1,75 @@
 # Splyzo Admin Dashboard Website
 
-Responsive admin website — navy (#0B2E5F) / orange (#FF7A00) design. Desktop, tablet aur mobile par chalta hai (mobile par sidebar ☰ menu se khulta hai).
-Koi build step nahi hai — plain HTML/CSS/JS hai, isliye kahin bhi host ho jayega. Supplier map bhi CSS se bana hai, koi external map library nahi hai.
+Splyzo Store ka admin panel — **Fresh Green theme** (customer app jaisa): primary green `#1E9E4A`, orange `#FF7A00`, cream background `#F6FBF3`. Login screen ka background logo ke navy `#062158` se match hai.
+Plain HTML/CSS/JS hai, koi build step nahi — desktop, tablet aur mobile par chalta hai (mobile par sidebar ☰ menu se khulta hai).
 
-## Subah demo check — step by step
+**Single-store model:** customer ko sirf **Splyzo Store** dikhta hai, dukaanon ke naam nahi. Admin ke andar partner dukaanon ka record **Store Partners** page par rehta hai (approve/reject yahin se hota hai).
 
-### Option A: Sirf dashboard (demo data) — sabse aasan
+## Chalane ke steps
+
+### Option A: Backend ke saath real (live) data — asli tareeka
+```bash
+# 1) Pehle backend chalao (ek terminal mein)
+cd ../backend
+npm install        # sirf pehli baar
+npm start          # http://localhost:4000
+
+# 2) Phir dashboard (dusre terminal mein)
+cd ../admin_dashboard
+npm start          # http://localhost:5173
+```
+1. Browser mein `http://localhost:5173` kholo.
+2. Login: mobile `9999999999`, OTP `123456` (demo OTP — real SMS nahi jata), API URL default `http://localhost:4000/api/v1` — **Login karo** dabao.
+3. Upar badge **"● Live backend connected"** aur har page par **"● Live backend data"** chip dikhega — matlab real backend data aa raha hai.
+4. Dashboard port badalna ho to: `PORT=8080 npm start`.
+
+### Option B: Sirf dashboard (demo data)
 ```bash
 cd admin_dashboard
 npm start          # http://localhost:5173
 ```
-1. Browser mein `http://localhost:5173` kholo.
-2. Login screen par mobile `9999999999` aur OTP `123456` pehle se bhara milega — **Login karo** dabao.
-3. Backend band hai, isliye upar peela banner aayega: *"Backend API se connect nahi hua — demo data dikha raha hai"*. Ye normal hai.
-4. Har page demo data se khulega aur buttons kaam karenge (approve/reject, status badalna, naya supplier/coupon add karna — sab local/demo mein hoga, page refresh par reset ho jayega).
+Backend band ho to bhi login ho jayega (OTP `123456`), lekin upar peela **"⚠️ Demo mode"** banner, badge aur har page par demo chip saaf dikhega — ye demo data hai, real nahi. Changes (approve, status, coupon add waghera) sirf usi page session mein rahenge, refresh par reset ho jayenge.
 
-### Option B: Backend ke saath live data
-```bash
-# 1) Pehle backend chalao (alag terminal mein)
-cd ../backend && npm install && npm start     # http://localhost:4000
+## Backend address (API URL) kahan badle?
+Default address ek hi jagah hai: **`config.js`** file mein `API_BASE_URL` (default `http://localhost:4000/api/v1`).
+- Backend dusre computer par hai (same Wi-Fi): `config.js` mein us computer ka IP likho, e.g. `http://192.168.1.10:4000/api/v1`.
+- Live server par hai: `https://api.example.com/api/v1` jaisa address likho.
+- Login screen aur Settings page par bhi API URL badal sakte ho — wahan badla hua address browser mein save ho jata hai aur `config.js` wale default se upar rehta hai. Wapas default par aana ho to browser ka site data clear karo.
 
-# 2) Phir dashboard (dusre terminal mein)
-cd admin_dashboard
-npm start                                     # http://localhost:5173
-```
-1. Browser mein `http://localhost:5173` kholo.
-2. Mobile `9999999999`, OTP `123456`, API URL `http://localhost:4000/api/v1` (default) — **Login karo**.
-3. Upar badge **"Live API connected"** dikhega aur peela banner nahi aayega — matlab real backend data aa raha hai.
-4. Koi naya endpoint backend mein abhi na bana ho to wo page demo/local data se chal jayega, baaki pages live rahenge. Change karne par toast mein likha aayega ki API nahi mila aur local save hua.
+## Pages — kya real backend se hai, kya demo/local
+Har page ke upar chip batata hai data live hai ya demo/local. Backend chalne par:
 
-Port badalna ho to: `PORT=8080 npm start` (dashboard), backend ka port uske apne setup se badlega — phir login screen/Settings mein API URL bhi badal do.
+| Page | Real backend se | Demo/local fallback (backend mein endpoint nahi hai) |
+|---|---|---|
+| Dashboard | Stats (`/admin/stats`), store khula/band (`/store/status`), bookings/suggestions count | — |
+| Store Partners | List + map, **Approve/Reject** (`/admin/suppliers`) | Naya partner add — `POST /admin/suppliers` backend mein nahi hai, local/demo mein rahega |
+| Customers | Customer list + counts (`/admin/users`) | — |
+| Categories | List, add, delete (`/categories`, `/admin/categories`) | — |
+| Products | List, search, price/discount, stock, delete (`/admin/products`) | — |
+| Orders | Orders, tracking timeline (time ke saath), delivery partner, ETA, **Live tracking** (`/orders/:id/tracking`), status aage badhana / cancel (`PATCH /orders/:id/status`) | — |
+| Service Bookings | List, Confirm/Complete/Cancel (`/services/bookings`) | — |
+| Product Suggestions | List (`/admin/suggestions`) | Added/Reject mark — status endpoint backend mein nahi hai, local/demo mein save hoga |
+| Offers / Coupons | Chal rahe offers + coupons (`/offers`) | Naya coupon add — coupon-add endpoint backend mein nahi hai, local/demo mein rahega |
+| Bulk Quotes | List + price bhejna (`/admin/quotes`, `PATCH /quotes/:id/respond`) | — |
+| Payments | Payment list, paid/pending total (`/admin/payments`) | — |
+| Settings | Delivery fees, store timing, area, delivery radius, support contact (`/admin/settings`) | — |
+
+Backend band ho ya koi ek endpoint na mile, to wo page demo data se khul jata hai aur chip/banner mein saaf likha aata hai — baaki pages live rehte hain.
 
 ## Demo login
 - Mobile: `9999999999` (admin)
 - OTP: `123456` (demo mode — koi real SMS nahi jata)
-- API URL login screen par badal sakte ho (default `http://localhost:4000/api/v1`)
-
-## Pages
-- **Dashboard** — revenue, orders, suppliers, customers, products, bulk quotes, **service bookings aur product suggestions** ke stat cards + orders-by-status chart + recent orders (delivery type badge ke saath)
-- **Suppliers** — upar **nearby suppliers ka map view** (beech mein "Aap", aas-paas pins distance ke saath; hara = khula, grey = band, orange = approval pending), **naya supplier add form** (naam, owner, phone, area, address, lat, lng, categories — PENDING mein jata hai), aur table (distance, rating + reviews, khula/band badge, categories, status, approve/reject)
-- **Customers** — customer list
-- **Categories** — add / delete (Cement se Lighting tak 12 categories demo mein)
-- **Products** — search, stock warning, delete
-- **Orders** — har order ka card: **delivery type badge** (⚡ Express 30-min / 📅 Scheduled / 🚚 Standard), **tracking timeline** (Order mila → Confirm → Pack hua → Raste mein → Deliver ho gaya), **delivery partner ka naam + phone**, **ETA (minute)**, address, items, aur "Status aage badhao" button
-- **Service Bookings** 🆕 — plumber/electrician/painter jaisi bookings ki list; Pending ko **Confirm**, Confirmed ko **Complete**, ya **Cancel** karo
-- **Product Suggestions** 🆕 — customer ne jo product maanga lekin catalog mein nahi mila; **Added ✓ / Reject / New** mark karo
-- **Offers / Coupons** 🆕 — chal rahe offers ke cards, coupon codes ki list (discount, max discount, minimum order, valid till), aur **naya coupon add form**
-- **Bulk Quotes** — quote requests aur supplier price
-- **Payments** — paid total + payment list
-- **Settings** — API URL, delivery fee, free-delivery limit, support contact
-
-## Backend API (jo dashboard use karta hai)
-Base: `http://localhost:4000/api/v1`, response `{ success, data }`, login ke baad Bearer token.
-- `POST /auth/verify-otp` — admin login
-- `GET /admin/stats` — dashboard stats (service bookings / suggestions count yahan ho to wahi use hota hai, warna alag endpoint se)
-- `GET /admin/suppliers`, `POST /admin/suppliers` (naya supplier), `PATCH /admin/suppliers/:id/approve` | `/reject`
-- `GET /admin/users`, `GET /categories`, `POST/DELETE /admin/categories`, `GET /admin/products`, `DELETE /admin/products/:id`
-- `GET /admin/orders`, `PATCH /orders/:id/status`
-- `GET /services/bookings`, `PATCH /services/bookings/:id/status` (`PENDING/CONFIRMED/COMPLETED/CANCELLED`)
-- `GET /admin/suggestions` (na mile to `GET /suggestions`), status ke liye `PATCH .../suggestions/:id/status`
-- `GET /offers` (`{ offers, coupons }`), naya coupon `POST /admin/coupons` (na mile to `/offers/coupons`, `/coupons` try hota hai)
-- `GET /admin/quotes`, `GET /admin/payments`, `GET/PATCH /admin/settings`
-
-Har jagah demo fallback hai: backend band ho ya koi endpoint na mile, to page demo data se khulta hai aur changes local mein ho jate hain.
+- Galat OTP par backend error dikhayega; backend band ho aur OTP `123456` ho to Demo mode khulega.
 
 ## Files
 - `index.html` — login + layout + sidebar
-- `styles.css` — navy/orange responsive design, supplier map, tracking timeline, offer cards
-- `app.js` — API connection + demo fallback + saare pages
+- `config.js` — **backend API address (default yahan badlo)**
+- `styles.css` — Fresh Green theme, store partners map, tracking timeline, offer cards
+- `app.js` — backend API connection + demo fallback + saare pages
 - `server.js` — zero-dependency static server (port 5173, `PORT` env se badal sakte ho)
+- `logo.png`, `favicon.png` — Splyzo logo
 
 ## Real keys ke bina kya nahi chalega
 - Real SMS OTP (MSG91/Twilio) aur online payment (Razorpay) — keys backend ke `.env` mein lagenge, dashboard mein nahi.
-- Supplier map abhi approximate CSS view hai (distance ke hisaab se pin). Real Google Map chahiye to baad mein lat/lng se jod sakte hain.
-- Production hosting ke liye is folder ko kisi bhi static host (Vercel/Netlify/Nginx) par daal do aur Settings mein live backend API URL set karo.
+- Store Partners map abhi approximate CSS view hai (distance ke hisaab se pin). Real Google Map chahiye to baad mein lat/lng se jod sakte hain.
+- Production hosting ke liye is folder ko kisi bhi static host (Vercel/Netlify/Nginx) par daal do aur `config.js` mein live backend API URL set karo.

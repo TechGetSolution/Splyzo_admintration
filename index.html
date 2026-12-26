@@ -8,30 +8,32 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<!-- Login -->
+<!-- Login (background logo ke navy #062158 se match) -->
 <section id="loginView" class="login-wrap">
   <div class="login-card">
-    <img class="logo-img" src="logo.png" alt="Splyzo logo">
-    <p class="muted">Admin Dashboard — building materials marketplace</p>
+    <div class="login-logo"><img src="logo.png" alt="Splyzo logo"></div>
+    <h2>Splyzo Store — Admin Dashboard</h2>
+    <p class="muted">Building materials store ka admin panel. Customer ko sirf <b>Splyzo Store</b> dikhta hai.</p>
     <label>Mobile number</label>
     <input id="loginPhone" type="tel" maxlength="10" value="9999999999" autocomplete="tel">
     <label>OTP (demo mode mein 123456)</label>
     <input id="loginOtp" type="text" maxlength="6" value="123456" inputmode="numeric">
     <label>Backend API URL</label>
     <input id="loginApi" type="text" value="http://localhost:4000/api/v1">
+    <p class="muted small">Default address <code>config.js</code> mein hai — yahan badla hua address browser mein save ho jata hai.</p>
     <button id="loginBtn" class="btn-primary">Login karo</button>
     <p id="loginMsg" class="muted small"></p>
-    <p class="muted small">Backend band ho to bhi demo data se dashboard khul jayega.</p>
+    <p class="muted small">Backend band ho to bhi demo data se dashboard khul jayega — upar <b>Demo mode</b> saaf dikhega.</p>
   </div>
 </section>
 
 <!-- App -->
 <div id="appView" class="app hidden">
   <aside class="sidebar" id="sidebar">
-    <div class="logo light"><img class="logo-img sidebar-logo" src="logo.png" alt="Splyzo logo"></div>
+    <div class="sidebar-logo-wrap"><img src="logo.png" alt="Splyzo logo"></div>
     <nav id="nav">
       <button data-page="dashboard" class="active">📊 Dashboard</button>
-      <button data-page="suppliers">🏪 Suppliers</button>
+      <button data-page="suppliers">🏪 Store Partners</button>
       <button data-page="customers">👥 Customers</button>
       <button data-page="categories">🗂️ Categories</button>
       <button data-page="products">📦 Products</button>
@@ -51,14 +53,16 @@
       <button id="menuBtn" class="menu-btn">☰</button>
       <h1 id="pageTitle">Dashboard</h1>
       <span id="modeBadge" class="badge">…</span>
+      <span id="liveBadge" class="badge live-badge hidden"></span>
       <span id="adminName" class="muted"></span>
     </header>
-    <div id="demoBanner" class="banner hidden">⚠️ Backend API se connect nahi hua — demo data dikha raha hai. Backend chalao: <code>cd backend && npm start</code></div>
+    <div id="demoBanner" class="banner hidden">⚠️ <b>Demo mode</b> — Backend API se connect nahi hua, isliye demo data dikha raha hai (real data nahi hai). Backend chalao: <code>cd backend &amp;&amp; npm start</code> phir page refresh karke dobara login karo.</div>
     <section id="content"></section>
   </main>
 </div>
 
 <div id="toast" class="toast hidden"></div>
+<script src="config.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

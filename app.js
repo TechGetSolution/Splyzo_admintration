@@ -17,13 +17,27 @@ const fmtDate = (v) => {
   return isNaN(d) ? esc(v) : d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
 };
 
-let apiBase = localStorage.getItem('splyzo_api') || 'http://localhost:4000/api/v1';
+/* Backend address: pehle browser mein save kiya hua (login/Settings se),
+   warna config.js ka default, warna localhost:4000 */
+let apiBase = localStorage.getItem('splyzo_api')
+  || (window.SPLYZO_CONFIG && window.SPLYZO_CONFIG.API_BASE_URL)
+  || 'http://localhost:4000/api/v1';
 let token = localStorage.getItem('splyzo_admin_token') || '';
 let demoMode = false;
 let page = 'dashboard';
 const cache = {};
+/* Live update state (neeche live module dekho): known = pehle se dekhe hue ids
+   (null = baseline abhi nahi bana), unseen = naye ids jo abhi us page par
+   highlight hokar dikhe nahi hain (sidebar badge inhi ka count hai) */
+let liveTimer = null;
+let liveBusy = false;
+let liveSilentRender = false;
+let renderInFlight = null;
+const liveKnown = { orders: null, bookings: null, quotes: null, suggestions: null };
+const liveUnseen = { orders: new Set(), bookings: new Set(), quotes: new Set(), suggestions: new Set() };
+const liveHighlightedOnDashboard = new Set();
 /* API fail ho jaye to local changes yahan rehte hain, taaki page par turant dikhen */
-const local = { suppliers: [], coupons: [], supplierStatus: {}, orderStatus: {}, bookingStatus: {}, suggestionStatus: {} };
+const local = { suppliers: [], coupons: [], supplierStatus: {}, orderStatus: {}, bookingStatus: {}, suggestionStatus: {}, quoteReply: {} };
 
 const DEMO = {
   stats: {
@@ -86,7 +100,7 @@ const DEMO = {
   ],
   offersData: {
     offers: [
-      { id: 'off-1', title: '30-Minute Express Delivery', description: 'Nearby supplier se cement, bricks aur hardware sirf 30 minute mein. Koi minimum quantity nahi.', discountText: 'Express', validTill: '2026-12-31' },
+      { id: 'off-1', title: '30-Minute Express Delivery', description: 'Splyzo Store se cement, bricks aur hardware sirf 30 minute mein. Koi minimum quantity nahi.', discountText: 'Express', validTill: '2026-12-31' },
       { id: 'off-2', title: 'Cement par khaas rate', description: '100 bag se zyada cement order par bulk rate + free delivery.', discountText: 'Bulk rate', validTill: '2026-12-31' },
       { id: 'off-3', title: 'Pehla order offer', description: 'FIRST10 coupon se pehle order par 10% off (max ₹500).', discountText: '10% OFF', validTill: '2027-01-15' },
     ],
@@ -100,7 +114,7 @@ const DEMO = {
 };
 DEMO.stats.recentOrders = DEMO.orders;
 
-function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden'); setTimeout(() => t.classList.add('hidden'), 3400); }
+function toast(msg, ms = 3400) { const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden'); setTimeout(() => t.classList.add('hidden'), ms); }
 
 async function api(path, opts = {}) {
   const res = await fetch(apiBase + path, {
@@ -108,24 +122,56 @@ async function api(path, opts = {}) {
     headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(opts.headers || {}) },
   });
   const json = await res.json().catch(() => ({}));
-  if (!res.ok || json.success === false) throw new Error(json.error || ('API error ' + res.status));
+  if (!res.ok || json.success === false) {
+    const err = new Error(json.error || ('API error ' + res.status));
+    err.status = res.status;
+    throw err;
+  }
   return json.data;
 }
+/* Har page par kaunsa data live backend se aaya aur kaunsa demo/local —
+   page ke upar chip mein saaf dikhta hai (render() dekho) */
+let pageSources = [];
+const SOURCE_LABELS = {
+  stats: 'Dashboard stats', suppliers: 'Store partners', users: 'Customers',
+  categories: 'Categories', products: 'Products', orders: 'Orders',
+  bookings: 'Service bookings', suggestions: 'Product suggestions',
+  offersData: 'Offers/coupons', quotes: 'Bulk quotes', payments: 'Payments', settings: 'Settings',
+};
 async function load(path, demoKey) {
-  if (!demoMode) { try { return await api(path); } catch (e) { setDemo(true); } }
+  if (!demoMode) {
+    try { const data = await api(path); pageSources.push({ key: demoKey, live: true }); return data; }
+    catch (e) {
+      /* Sirf ye endpoint missing (404) hai to baaki dashboard live rehta hai,
+         ye page demo data se khulega. Backend band/auth fail ho to poora Demo mode.
+         Live auto-refresh (silent) mein fail ho to demo mein mat giro — purana
+         page waise ka waisa rakho, agle 10 sec mein phir try hoga. */
+      if (e.status !== 404) { if (liveSilentRender) throw e; setDemo(true); }
+    }
+  }
+  pageSources.push({ key: demoKey, live: false });
   return JSON.parse(JSON.stringify(DEMO[demoKey]));
 }
 /* Naye endpoints ke liye: ek-ek karke try karo, sab fail to demo data — poora dashboard demo mode mein nahi jata */
 async function loadTry(paths, demoKey) {
   if (!demoMode) {
-    for (const p of paths) { try { return await api(p); } catch (e) { /* agla endpoint try karo */ } }
+    let lastErr = null;
+    for (const p of paths) {
+      try { const data = await api(p); pageSources.push({ key: demoKey, live: true }); return data; }
+      catch (e) { lastErr = e; /* agla endpoint try karo */ }
+    }
+    /* Live auto-refresh mein backend hi band hai (404 nahi) to purana page rakho */
+    if (liveSilentRender && lastErr && lastErr.status !== 404) throw lastErr;
   }
+  pageSources.push({ key: demoKey, live: false });
   return JSON.parse(JSON.stringify(DEMO[demoKey]));
 }
 function setDemo(on) {
   demoMode = on;
   $('#demoBanner').classList.toggle('hidden', !on);
-  const b = $('#modeBadge'); b.textContent = on ? 'Demo data mode' : 'Live API connected'; b.classList.toggle('demo', on);
+  const b = $('#modeBadge'); b.textContent = on ? '⚠️ Demo mode — demo data' : '● Live backend connected'; b.classList.toggle('demo', on);
+  /* Demo mode mein live polling band; live backend par 10-sec polling shuru */
+  if (on) stopLivePolling(); else startLivePolling();
 }
 async function mutate(fn, demoFn, successMsg) {
   if (!demoMode) { try { await fn(); toast(successMsg); return render(); } catch (e) { toast('Error: ' + e.message); return; } }
@@ -156,12 +202,17 @@ const deliveryBadge = (o) => {
 };
 const partnerName = (o) => {
   const p = pick(o, ['deliveryPartner', 'delivery_partner', 'rider', 'partner'], '');
-  if (!p) return '';
-  return typeof p === 'object' ? pick(p, ['name', 'partnerName'], '') : String(p);
+  if (p) return typeof p === 'object' ? pick(p, ['name', 'partnerName'], '') : String(p);
+  return pick(o, ['deliveryPartnerName'], '');
 };
 const partnerPhone = (o) => {
   const p = o.deliveryPartner;
   return p && typeof p === 'object' ? pick(p, ['phone', 'mobile'], '') : pick(o, ['deliveryPartnerPhone'], '');
+};
+const fmtTime = (v) => {
+  if (!v) return '';
+  const d = new Date(v);
+  return isNaN(d) ? '' : d.toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
 };
 
 function orderTimeline(o) {
@@ -169,9 +220,12 @@ function orderTimeline(o) {
   const labels = { PLACED: 'Order mila', CONFIRMED: 'Confirm', PACKED: 'Pack hua', OUT_FOR_DELIVERY: 'Raste mein', DELIVERED: 'Deliver ho gaya' };
   if (o.status === 'CANCELLED') return `<div class="timeline cancelled">❌ Ye order cancel ho gaya hai</div>`;
   const idx = Math.max(0, steps.indexOf(o.status));
+  const history = asList(o.statusHistory || o.timeline || [], []);
+  const atOf = (st) => { const h = history.find(x => x && x.status === st); return h ? fmtTime(h.at || h.time || h.createdAt) : ''; };
   return `<div class="timeline">${steps.map((s, i) => `
     <div class="tl-step ${i < idx ? 'done' : i === idx ? 'current' : ''}">
       <div class="tl-dot">${i < idx ? '✓' : i + 1}</div><div class="tl-lbl">${labels[s]}</div>
+      ${atOf(s) ? `<div class="tl-time">${atOf(s)}</div>` : ''}
     </div>${i < steps.length - 1 ? `<div class="tl-line ${i < idx ? 'done' : ''}"></div>` : ''}`).join('')}
   </div>`;
 }
@@ -189,7 +243,7 @@ function supplierMap(list) {
     return `<div class="map-pin ${cls}" style="left:${left.toFixed(1)}%;top:${top.toFixed(1)}%" title="${esc(s.name)} — ${s._dist} km">
       <span class="pin-dot">📍</span><span class="pin-lbl">${esc(s.name)}<br><b>${s._dist} km</b></span></div>`;
   }).join('');
-  return `<div class="card"><h2>🗺️ Nearby suppliers (map view)</h2>
+  return `<div class="card"><h2>🗺️ Store Partners (map view)</h2>
     <div class="supplier-map">
       <div class="map-ring r1"></div><div class="map-ring r2"></div><div class="map-ring r3"></div>
       <div class="map-center">📍<span>Aap</span></div>${pins}
@@ -198,7 +252,7 @@ function supplierMap(list) {
       <span><i class="dot open"></i> Khula hai</span>
       <span><i class="dot closed"></i> Band hai</span>
       <span><i class="dot pending"></i> Approval pending</span>
-      <span class="muted">Pin jitna door, supplier utna door (approx view hai)</span>
+      <span class="muted">Pin jitna door, partner dukaan utni door (approx view hai)</span>
     </div></div>`;
 }
 
@@ -225,11 +279,25 @@ const pages = {
       sugPending = list.filter(x => ['NEW', 'PENDING'].includes(String(x.status || 'NEW').toUpperCase())).length;
     }
     const recent = asList(s.recentOrders || [], ['orders']);
-    return `
+    /* Splyzo Store abhi khula hai ya band (backend /store/status) */
+    let storeCard = '';
+    if (!demoMode) {
+      try {
+        const st = await api('/store/status');
+        storeCard = `<div class="card"><div class="store-status">
+          <span>${st.isOpen ? '<span class="pill green">🟢 Splyzo Store khula hai</span>' : '<span class="pill red">🔴 Splyzo Store band hai</span>'}</span>
+          <span>🕗 Timing: <b>${esc(st.openTime || '')} – ${esc(st.closeTime || '')}</b></span>
+          <span>📍 Area: <b>${esc(st.areaName || '—')}</b></span>
+          <span>⚡ Express delivery: <b>${st.expressDeliveryMinutes ?? 30} minute</b>${st.deliveryAvailable ? '' : ' <span class="muted">(abhi available nahi)</span>'}</span>
+          <span class="muted">${esc(st.message || '')}</span>
+        </div></div>`;
+      } catch (e) { /* store status na mile to card chhupa do */ }
+    }
+    return storeCard + `
     <div class="grid">
       <div class="stat accent"><div class="num">${inr(s.totalRevenue)}</div><div class="lbl">Total revenue</div></div>
       <div class="stat"><div class="num">${s.totalOrders ?? 0}</div><div class="lbl">Total orders (${s.pendingOrders ?? 0} naye)</div></div>
-      <div class="stat"><div class="num">${s.totalSuppliers ?? 0}</div><div class="lbl">Suppliers (${s.pendingSuppliers ?? 0} approval pending)</div></div>
+      <div class="stat"><div class="num">${s.totalSuppliers ?? 0}</div><div class="lbl">Store Partners (${s.pendingSuppliers ?? 0} approval pending)</div></div>
       <div class="stat"><div class="num">${s.totalCustomers ?? 0}</div><div class="lbl">Customers</div></div>
       <div class="stat"><div class="num">${s.totalProducts ?? 0}</div><div class="lbl">Products</div></div>
       <div class="stat"><div class="num">${s.totalQuotes ?? 0}</div><div class="lbl">Bulk quotes (${s.pendingQuotes ?? 0} pending)</div></div>
@@ -240,7 +308,7 @@ const pages = {
       ${byStatus.map(o => `<div class="bar-row"><span class="lbl">${esc(String(o.status).replaceAll('_', ' '))}</span><div class="bar-track"><div class="bar-fill" style="width:${(o.count || 0) / max * 100}%"></div></div><b>${o.count || 0}</b></div>`).join('') || '<p class="muted">Abhi koi order nahi hai</p>'}
     </div>
     <div class="card"><h2>Recent orders</h2><table><thead><tr><th>Order</th><th>Customer</th><th>Delivery</th><th>Total</th><th>Status</th></tr></thead>
-    <tbody>${recent.map(o => `<tr><td>${esc(o.id)}</td><td>${esc(pick(o, ['contactName', 'customerName', 'name']))}</td><td>${deliveryBadge(o)}</td><td>${inr(o.total)}</td><td>${pill(o.status)}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">Koi recent order nahi hai</td></tr>'}</tbody></table></div>`;
+    <tbody>${recent.map(o => `<tr data-live-id="orders:${esc(o.id)}"><td>${esc(o.id)}</td><td>${esc(pick(o, ['contactName', 'customerName', 'name']))}</td><td>${deliveryBadge(o)}</td><td>${inr(o.total)}</td><td>${pill(o.status)}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">Koi recent order nahi hai</td></tr>'}</tbody></table></div>`;
   },
 
   async suppliers() {
@@ -248,10 +316,11 @@ const pages = {
     const seen = new Set(apiList.map(s => s.id));
     const list = cache.suppliers = [...local.suppliers.filter(s => !seen.has(s.id)), ...apiList]
       .map(s => local.supplierStatus[s.id] ? { ...s, status: local.supplierStatus[s.id], verified: local.supplierStatus[s.id] === 'APPROVED' } : s);
-    return supplierMap(list) + `
-    <div class="card"><h2>➕ Naya supplier add karo</h2>
+    return `<p class="muted" style="margin:0 0 14px">Single-store model: customer ko sirf <b>Splyzo Store</b> dikhta hai — partner dukaanon ke naam sirf admin ke andar record ke liye hain.</p>`
+    + supplierMap(list) + `
+    <div class="card"><h2>➕ Naya store partner add karo</h2>
       <div class="form-grid">
-        <div><label class="muted small">Shop / supplier naam *</label><input id="supName" placeholder="e.g. Sharma Traders"></div>
+        <div><label class="muted small">Partner dukaan ka naam *</label><input id="supName" placeholder="e.g. Sharma Traders"></div>
         <div><label class="muted small">Owner naam</label><input id="supOwner" placeholder="e.g. Rajesh Sharma"></div>
         <div><label class="muted small">Phone *</label><input id="supPhone" maxlength="10" inputmode="numeric" placeholder="98XXXXXXXX"></div>
         <div><label class="muted small">Area</label><input id="supArea" placeholder="e.g. Lal Bazar"></div>
@@ -260,10 +329,10 @@ const pages = {
         <div><label class="muted small">Longitude (lng)</label><input id="supLng" type="number" step="any" placeholder="77.2090"></div>
         <div class="wide"><label class="muted small">Categories (comma se alag karo)</label><input id="supCats" placeholder="Cement, Bricks, Steel"></div>
       </div>
-      <button class="btn orange" style="margin-top:16px;padding:12px 26px" onclick="addSupplier()">Supplier add karo</button>
-      <p class="muted small">Naya supplier PENDING status mein jayega, phir neeche se Approve karo.</p>
+      <button class="btn orange" style="margin-top:16px;padding:12px 26px" onclick="addSupplier()">Store partner add karo</button>
+      <p class="muted small">Naya partner PENDING status mein jayega, phir neeche se Approve karo. (Backend mein abhi partner-add endpoint nahi hai — add kiya hua partner local/demo mein rahega, refresh par hat jayega.)</p>
     </div>` +
-      table(['Shop', 'Owner / Phone', 'Area / Address', 'Distance', 'Rating', 'Khula/Band', 'Categories', 'Status', 'Action'], list.map(s => `<tr>
+      table(['Partner dukaan (admin record)', 'Owner / Phone', 'Area / Address', 'Distance', 'Rating', 'Khula/Band', 'Categories', 'Status', 'Action'], list.map(s => `<tr>
       <td><b>${esc(s.name)}</b>${s.verified ? ' ✅' : ''}</td>
       <td>${esc(s.ownerName || '—')}<br><span class="muted">${esc(s.phone || '')}</span></td>
       <td>${esc(s.area || '—')}${s.address ? `<br><span class="muted small">${esc(s.address)}</span>` : ''}</td>
@@ -277,8 +346,13 @@ const pages = {
   },
 
   async customers() {
-    const list = (cache.users = asList(await load('/admin/users', 'users'), ['users'])).filter(u => !u.role || u.role === 'customer');
-    return table(['Name', 'Phone', 'Address', 'Joined'], list.map(u => `<tr><td><b>${esc(u.name)}</b></td><td>${esc(u.phone)}</td><td>${esc(u.address || '—')}</td><td>${u.createdAt ? fmtDate(u.createdAt) : '—'}</td></tr>`));
+    const all = cache.users = asList(await load('/admin/users', 'users'), ['users']);
+    const list = all.filter(u => !u.role || u.role === 'customer');
+    return `<div class="grid">
+      <div class="stat accent"><div class="num">${list.length}</div><div class="lbl">Total customers</div></div>
+      <div class="stat"><div class="num">${all.filter(u => u.role === 'supplier').length}</div><div class="lbl">Store partner logins</div></div>
+      <div class="stat"><div class="num">${all.filter(u => u.role === 'admin').length}</div><div class="lbl">Admin logins</div></div>
+    </div>` + table(['Name', 'Phone', 'Address', 'Joined'], list.map(u => `<tr><td><b>${esc(u.name)}</b></td><td>${esc(u.phone)}</td><td>${esc(u.address || '—')}</td><td>${u.createdAt ? fmtDate(u.createdAt) : '—'}</td></tr>`));
   },
 
   async categories() {
@@ -300,13 +374,23 @@ const pages = {
   async orders() {
     const list = (cache.orders = asList(await load('/admin/orders', 'orders'), ['orders']))
       .map(o => local.orderStatus[o.id] ? { ...o, status: local.orderStatus[o.id] } : o);
+    /* Partner dukaan ka naam sirf admin record ke liye (customer ko Splyzo Store dikhta hai) */
+    let partnerNames = {};
+    if (!demoMode) {
+      try { asList(await api('/admin/suppliers'), ['suppliers']).forEach(x => { partnerNames[x.id] = x.name; }); }
+      catch (e) { /* naam na mile to sirf id dikhega */ }
+    } else {
+      DEMO.suppliers.forEach(x => { partnerNames[x.id] = x.name; });
+    }
     const next = { PLACED: 'CONFIRMED', CONFIRMED: 'PACKED', PACKED: 'OUT_FOR_DELIVERY', OUT_FOR_DELIVERY: 'DELIVERED' };
     if (!list.length) return '<div class="card"><p class="muted">Abhi koi order nahi hai</p></div>';
     return list.map(o => {
       const partner = partnerName(o), pPhone = partnerPhone(o);
       const eta = pick(o, ['etaMinutes', 'eta_minutes', 'eta'], '');
       const items = asList(o.items || [], []);
-      return `<div class="card order-card">
+      const shopName = pick(o, ['supplierName'], '') && o.supplierName !== 'Splyzo Store'
+        ? o.supplierName : (partnerNames[o.supplierId] || '');
+      return `<div class="card order-card" data-live-id="orders:${esc(o.id)}">
         <div class="order-head">
           <div><b>${esc(o.id)}</b> ${deliveryBadge(o)} ${pill(o.status)}</div>
           <div class="order-total">${inr(o.total)} <span class="muted small">· ${esc(o.paymentMethod || '')}</span></div>
@@ -314,13 +398,22 @@ const pages = {
         <div class="order-meta">
           <span>👤 <b>${esc(pick(o, ['contactName', 'customerName', 'name']))}</b> ${esc(pick(o, ['contactPhone', 'phone']))}</span>
           ${o.address ? `<span>📍 ${esc(typeof o.address === 'object' ? pick(o.address, ['line', 'address', 'area']) : o.address)}</span>` : ''}
+          ${shopName ? `<span>🏪 Partner dukaan (admin record): <b>${esc(shopName)}</b></span>` : ''}
           ${partner ? `<span>🛵 Delivery partner: <b>${esc(partner)}</b>${pPhone ? ' · ' + esc(pPhone) : ''}</span>` : '<span class="muted">🛵 Delivery partner abhi assign nahi hua</span>'}
-          ${eta !== '' && o.status !== 'DELIVERED' ? `<span>⏱️ ETA: <b>${esc(eta)} minute</b></span>` : ''}
+          ${eta !== '' && eta !== null && o.status !== 'DELIVERED' && o.status !== 'CANCELLED' ? `<span>⏱️ ETA: <b>${esc(eta)} minute</b></span>` : ''}
           ${o.scheduledDate ? `<span>📅 Scheduled: <b>${fmtDate(o.scheduledDate)}</b></span>` : ''}
+          ${o.createdAt ? `<span class="muted">🕗 ${fmtTime(o.createdAt)}</span>` : ''}
+          ${o.couponCode ? `<span>🎟️ Coupon: <b>${esc(o.couponCode)}</b>${o.discount ? ' (−' + inr(o.discount) + ')' : ''}</span>` : ''}
+          ${o.deliveryFee ? `<span class="muted">Delivery fee: ${inr(o.deliveryFee)}</span>` : ''}
         </div>
-        <div class="order-items">${items.map(i => `${esc(pick(i, ['name', 'productName']))} × ${i.quantity ?? 1} ${esc(i.unit || '')}`).join('<br>') || '<span class="muted">Items nahi dikhe</span>'}</div>
+        <div class="order-items">${items.map(i => `${esc(pick(i, ['name', 'productName']))} × ${i.quantity ?? 1} ${esc(i.unit || '')}${i.price ? ` <span class="muted">(${inr(i.price)} × ${i.quantity ?? 1} = ${inr(i.price * (i.quantity ?? 1))})</span>` : ''}`).join('<br>') || '<span class="muted">Items nahi dikhe</span>'}</div>
         ${orderTimeline(o)}
-        ${next[o.status] ? `<button class="btn navy" style="margin-top:14px" onclick="setOrderStatus('${esc(o.id)}','${next[o.status]}')">Status aage badhao: ${next[o.status].replaceAll('_', ' ')} →</button>` : ''}
+        <div class="btn-row" style="margin-top:14px">
+          ${next[o.status] ? `<button class="btn primary" onclick="setOrderStatus('${esc(o.id)}','${next[o.status]}')">Status aage badhao: ${next[o.status].replaceAll('_', ' ')} →</button>` : ''}
+          <button class="btn ghost" onclick="showTracking('${esc(o.id)}')">📍 Live tracking dekho</button>
+          ${!['DELIVERED', 'CANCELLED'].includes(o.status) ? `<button class="btn red" onclick="setOrderStatus('${esc(o.id)}','CANCELLED')">Order cancel karo</button>` : ''}
+        </div>
+        <div id="tracking-${esc(o.id)}"></div>
       </div>`;
     }).join('');
   },
@@ -333,7 +426,7 @@ const pages = {
       <div class="stat accent"><div class="num">${list.length}</div><div class="lbl">Total service bookings</div></div>
       <div class="stat"><div class="num">${pending}</div><div class="lbl">Pending (confirm karna hai)</div></div>
       <div class="stat"><div class="num">${list.filter(b => b.status === 'COMPLETED').length}</div><div class="lbl">Completed</div></div>
-    </div>` + table(['Booking', 'Service', 'Customer', 'Date / Time', 'Address', 'Expert', 'Price', 'Status', 'Action'], list.map(b => `<tr>
+    </div>` + table(['Booking', 'Service', 'Customer', 'Date / Time', 'Address', 'Expert', 'Price', 'Status', 'Action'], list.map(b => `<tr data-live-id="bookings:${esc(b.id)}">
       <td>${esc(b.id)}</td>
       <td><b>🛠️ ${esc(pick(b, ['serviceName', 'serviceType', 'service', 'name']))}</b></td>
       <td>${esc(pick(b, ['customerName', 'contactName', 'name']))}<br><span class="muted">${esc(pick(b, ['phone', 'contactPhone']))}</span></td>
@@ -358,14 +451,14 @@ const pages = {
       <div class="stat"><div class="num">${newCount}</div><div class="lbl">Nayi (dekhni hai)</div></div>
       <div class="stat"><div class="num">${list.filter(x => x.status === 'ADDED').length}</div><div class="lbl">Catalog mein add ho gayi</div></div>
     </div>
-    <p class="muted" style="margin:0 0 14px">Customer ne jo product maanga lekin catalog mein nahi mila — yahan dikhta hai. Add karne par <b>Added</b> mark karo.</p>` +
+    <p class="muted" style="margin:0 0 14px">Customer ne jo product maanga lekin catalog mein nahi mila — yahan dikhta hai. Add karne par <b>Added</b> mark karo. <span class="small">(Backend mein abhi suggestion-status endpoint nahi hai — mark local/demo mein save hoga.)</span></p>` +
       table(['Suggestion', 'Product maanga', 'Customer', 'Quantity', 'Note', 'Date', 'Status', 'Action'], list.map(x => {
         const st = String(x.status || 'NEW').toUpperCase() === 'PENDING' ? 'NEW' : String(x.status || 'NEW').toUpperCase();
-        return `<tr>
+        return `<tr data-live-id="suggestions:${esc(x.id)}">
       <td>${esc(x.id)}</td>
-      <td><b>💡 ${esc(pick(x, ['productName', 'name', 'material', 'title']))}</b></td>
-      <td>${esc(pick(x, ['customerName', 'contactName', 'name']))}<br><span class="muted">${esc(pick(x, ['phone', 'contactPhone']))}</span></td>
-      <td>${x.quantity ?? '—'} ${esc(x.unit || '')}</td>
+      <td><b>💡 ${esc(pick(x, ['productName', 'name', 'material', 'title']))}</b>${x.brand ? `<br><span class="muted small">${esc(x.brand)}</span>` : ''}${x.category ? `<br><span class="chip">${esc(x.category)}</span>` : ''}</td>
+      <td>${esc(pick(x, ['customerName', 'contactName', 'name'], x.customerId || '—'))}<br><span class="muted">${esc(pick(x, ['phone', 'contactPhone']))}</span></td>
+      <td>${esc(x.quantity ?? '—')}${x.unit && !String(x.quantity ?? '').includes(x.unit) ? ' ' + esc(x.unit) : ''}</td>
       <td>${esc(x.note || '—')}</td>
       <td>${x.createdAt ? fmtDate(x.createdAt) : '—'}</td>
       <td>${pill(st)}</td>
@@ -387,7 +480,7 @@ const pages = {
       <div class="offer-grid">${offers.map(o => `<div class="offer-card">
         <div class="offer-tag">${esc(pick(o, ['discountText', 'discount', 'tag'], o.discountPercent ? o.discountPercent + '% OFF' : 'Offer'))}</div>
         <b>${esc(pick(o, ['title', 'name']))}</b>
-        <p class="muted small">${esc(pick(o, ['description', 'desc', 'subtitle']))}</p>
+        <p class="muted small">${esc(pick(o, ['subtitle', 'description', 'desc']))}</p>
         ${o.couponCode ? `<span class="coupon-code">${esc(o.couponCode)}</span> ` : ''}
         ${o.validTill || o.expiresAt ? `<span class="muted small">Valid till: ${fmtDate(o.validTill || o.expiresAt)}</span>` : ''}
       </div>`).join('') || '<p class="muted">Abhi koi offer nahi hai</p>'}</div></div>
@@ -400,6 +493,7 @@ const pages = {
         <div><label class="muted small">Valid till</label><input id="cpnTill" type="date"></div>
       </div>
       <button class="btn orange" style="margin-top:16px;padding:12px 26px" onclick="addCoupon()">Coupon add karo</button>
+      <p class="muted small">Backend mein abhi coupon-add endpoint nahi hai — naya coupon local/demo mein rahega, refresh par hat jayega. Chal rahe coupons backend se live aate hain.</p>
     </div>` +
       table(['Coupon code', 'Discount', 'Max discount', 'Minimum order', 'Valid till', 'Status'], coupons.map(c => `<tr>
       <td><span class="coupon-code">${esc(c.code)}</span></td>
@@ -415,42 +509,66 @@ const pages = {
   },
 
   async quotes() {
-    const list = cache.quotes = asList(await load('/admin/quotes', 'quotes'), ['quotes']);
-    return table(['Quote', 'Material', 'Quantity', 'Note', 'Supplier price', 'Status'], list.map(q => `<tr>
-      <td>${esc(q.id)}</td><td><b>${esc(q.material)}</b></td><td>${q.quantity} ${esc(q.unit)}</td><td>${esc(q.note || '—')}</td>
-      <td>${q.supplierPrice ? inr(q.supplierPrice) : '—'}</td><td>${pill(q.status)}</td></tr>`));
+    const list = (cache.quotes = asList(await load('/admin/quotes', 'quotes'), ['quotes']))
+      .map(q => local.quoteReply[q.id] ? { ...q, ...local.quoteReply[q.id] } : q);
+    return `<div class="grid">
+      <div class="stat accent"><div class="num">${list.length}</div><div class="lbl">Total bulk quotes</div></div>
+      <div class="stat"><div class="num">${list.filter(q => q.status === 'PENDING').length}</div><div class="lbl">Pending (price dena hai)</div></div>
+    </div>` + table(['Quote', 'Material', 'Quantity', 'Note / Delivery address', 'Partner price', 'Status', 'Action'], list.map(q => `<tr data-live-id="quotes:${esc(q.id)}">
+      <td>${esc(q.id)}${q.createdAt ? `<br><span class="muted small">${fmtDate(q.createdAt)}</span>` : ''}</td>
+      <td><b>${esc(q.material)}</b></td><td>${q.quantity} ${esc(q.unit)}</td>
+      <td>${esc(q.note || '—')}${q.deliveryAddress ? `<br><span class="muted small">📍 ${esc(q.deliveryAddress)}</span>` : ''}</td>
+      <td>${q.supplierPrice ? '<b>' + inr(q.supplierPrice) + '</b>' : '—'}${q.supplierMessage ? `<br><span class="muted small">${esc(q.supplierMessage)}</span>` : ''}</td>
+      <td>${pill(q.status)}</td>
+      <td>${q.status === 'PENDING' ? `<div class="btn-row"><input id="quotePrice-${esc(q.id)}" type="number" placeholder="Price ₹" style="width:110px;padding:8px"><button class="btn primary" onclick="respondQuote('${esc(q.id)}')">Price bhejo</button></div>` : ''}</td></tr>`));
   },
 
   async payments() {
     const list = cache.payments = asList(await load('/admin/payments', 'payments'), ['payments']);
     const paid = list.filter(p => p.status === 'PAID').reduce((s, p) => s + Number(p.amount || 0), 0);
+    const pendingAmt = list.filter(p => p.status !== 'PAID').reduce((s, p) => s + Number(p.amount || 0), 0);
     return `<div class="grid"><div class="stat accent"><div class="num">${inr(paid)}</div><div class="lbl">Paid amount</div></div>
+      <div class="stat"><div class="num">${inr(pendingAmt)}</div><div class="lbl">Pending amount (COD baki)</div></div>
       <div class="stat"><div class="num">${list.length}</div><div class="lbl">Total payments</div></div></div>` +
-      table(['Payment', 'Order', 'Amount', 'Method', 'Status'], list.map(p => `<tr><td>${esc(p.id)}</td><td>${esc(p.orderId)}</td><td><b>${inr(p.amount)}</b></td><td>${esc(p.method)}</td><td>${pill(p.status)}</td></tr>`));
+      table(['Payment', 'Order', 'Amount', 'Method', 'Provider', 'Date', 'Status'], list.map(p => `<tr><td>${esc(p.id)}</td><td>${esc(p.orderId)}</td><td><b>${inr(p.amount)}</b></td><td>${esc(p.method)}</td><td>${esc(p.provider || '—')}</td><td>${p.createdAt ? fmtDate(p.createdAt) : '—'}</td><td>${pill(p.status)}</td></tr>`));
   },
 
   async settings() {
     const s = cache.settings = await load('/admin/settings', 'settings');
     return `<div class="card"><h2>App settings</h2>
-      <div class="row"><div><label class="muted small">Backend API URL</label><input id="setApi" value="${esc(apiBase)}"></div></div>
-      <div class="row" style="margin-top:14px">
+      <div class="row"><div><label class="muted small">Backend API URL (default config.js mein hai; yahan badla hua browser mein save hota hai)</label><input id="setApi" value="${esc(apiBase)}"></div></div>
+      <div class="form-grid" style="margin-top:14px">
         <div><label class="muted small">Delivery fee (₹)</label><input id="setFee" type="number" value="${s.deliveryFee ?? ''}"></div>
+        <div><label class="muted small">Express delivery fee (₹)</label><input id="setExpressFee" type="number" value="${s.expressDeliveryFee ?? ''}"></div>
+        <div><label class="muted small">Scheduled delivery fee (₹)</label><input id="setScheduledFee" type="number" value="${s.scheduledDeliveryFee ?? ''}"></div>
         <div><label class="muted small">Free delivery above (₹)</label><input id="setFree" type="number" value="${s.freeDeliveryAbove ?? ''}"></div>
+        <div><label class="muted small">Store khulne ka time</label><input id="setOpen" type="time" value="${esc(s.storeOpenTime || '08:00')}"></div>
+        <div><label class="muted small">Store band hone ka time</label><input id="setClose" type="time" value="${esc(s.storeCloseTime || '22:00')}"></div>
+        <div><label class="muted small">Delivery area naam</label><input id="setArea" value="${esc(s.areaName || '')}"></div>
+        <div><label class="muted small">Delivery radius (km) — iske bahar 30-min delivery nahi</label><input id="setRadius" type="number" step="any" value="${s.deliveryRadiusKm ?? ''}"></div>
+        <div><label class="muted small">Store naam (customer ko yahi dikhta hai)</label><input id="setStoreName" value="${esc(s.storeName || 'Splyzo Store')}"></div>
         <div><label class="muted small">Support phone</label><input id="setPhone" value="${esc(s.supportPhone || '')}"></div>
         <div><label class="muted small">Support email</label><input id="setEmail" value="${esc(s.supportEmail || '')}"></div>
       </div>
       <button class="btn orange" style="margin-top:18px;padding:12px 26px" onclick="saveSettings()">Save karo</button>
-      <p class="muted small">Payment gateway (Razorpay) aur SMS (MSG91/Twilio) keys backend ke .env mein lagenge — yahan nahi.</p></div>`;
+      <p class="muted small">API URL badla hai to save ke baad logout karke dobara login karo. Payment gateway (Razorpay) aur SMS (MSG91/Twilio) keys backend ke .env mein lagenge — yahan nahi.</p></div>`;
   },
 };
 
 function productTable(list) {
-  return table(['Product', 'Category', 'Supplier', 'Price', 'Stock', 'Action'], list.map(p => `<tr>
-    <td><b>${esc(p.name)}</b></td><td>${esc(p.categoryName || (p.category && p.category.name) || '')}</td><td>${esc(p.supplierName || (p.supplier && p.supplier.name) || '')}</td>
-    <td>${inr(p.price)}/${esc(p.unit)}</td><td>${p.stock} ${esc(p.unit)}${p.stock < 50 ? ' ⚠️' : ''}</td>
-    <td><button class="btn red" onclick="deleteProduct('${esc(p.id)}')">Delete</button></td></tr>`));
+  return table(['Product', 'Category', 'Store / Partner (admin record)', 'Price', 'Stock', 'Action'], list.map(p => {
+    const eff = pick(p, ['effectivePrice', 'discountPrice'], '');
+    const showPrice = eff !== '' && eff !== null && Number(eff) < Number(p.price) ? Number(eff) : Number(p.price);
+    return `<tr>
+    <td><b>${esc(p.name)}</b>${p.brand ? `<br><span class="muted small">${esc(p.brand)}</span>` : ''}${p.isBestSeller ? ' <span class="pill orange-pill">Best seller</span>' : ''}${p.isTrending ? ' <span class="pill green">Trending</span>' : ''}</td>
+    <td>${esc(p.categoryName || (p.category && p.category.name) || '')}</td>
+    <td>${esc(p.supplierName || (p.supplier && p.supplier.name) || p.storeName || 'Splyzo Store')}</td>
+    <td><b>${inr(showPrice)}</b>/${esc(p.unit)}${showPrice < Number(p.price) ? `<br><span class="muted small"><s>${inr(p.price)}</s>${p.discountPercent ? ' · ' + p.discountPercent + '% off' : ''}</span>` : ''}</td>
+    <td>${p.stock} ${esc(p.unit)}${p.stock < 50 ? ' ⚠️' : ''}</td>
+    <td><button class="btn red" onclick="deleteProduct('${esc(p.id)}')">Delete</button></td></tr>`;
+  }));
 }
-window.filterProducts = (q) => { $('#prodTable').innerHTML = productTable((cache.products || []).filter(p => p.name.toLowerCase().includes(q.toLowerCase()))); };
+window.filterProducts = (q) => { $('#prodTable').innerHTML = productTable((cache.products || []).filter(p => (p.name + ' ' + (p.brand || '') + ' ' + (p.categoryName || '')).toLowerCase().includes(q.toLowerCase()))); };
 
 window.approveSupplier = (id, approved) => mutateTry(
   async () => {
@@ -462,11 +580,11 @@ window.approveSupplier = (id, approved) => mutateTry(
     const s = DEMO.suppliers.find(x => x.id === id) || local.suppliers.find(x => x.id === id);
     if (s) { s.status = local.supplierStatus[id]; s.verified = approved; }
   },
-  approved ? 'Supplier approve ho gaya ✅' : 'Supplier reject ho gaya');
+  approved ? 'Store partner approve ho gaya ✅' : 'Store partner reject ho gaya');
 
 window.addSupplier = () => {
   const name = $('#supName').value.trim(), phone = $('#supPhone').value.trim();
-  if (!name) return toast('Supplier ka naam likho');
+  if (!name) return toast('Partner dukaan ka naam likho');
   if (!/^\d{10}$/.test(phone)) return toast('Phone 10 digit ka likho');
   const body = {
     name, ownerName: $('#supOwner').value.trim(), phone,
@@ -478,7 +596,7 @@ window.addSupplier = () => {
   mutateTry(
     () => api('/admin/suppliers', { method: 'POST', body: JSON.stringify(body) }),
     () => local.suppliers.unshift({ id: 'sup-local-' + Date.now(), ...body, rating: 0, ratingCount: 0, openNow: false, status: 'PENDING', verified: false, distanceKm: 1.0 }),
-    'Supplier add ho gaya ✅ (PENDING — approve karna baaki hai)');
+    'Store partner add ho gaya ✅ (PENDING — approve karna baaki hai)');
 };
 
 window.addCategory = () => {
@@ -498,6 +616,46 @@ window.setOrderStatus = (id, status) => mutateTry(
     const o = DEMO.orders.find(x => x.id === id); if (o) o.status = status;
   },
   'Order status update: ' + status.replaceAll('_', ' '));
+
+/* Backend GET /orders/:id/tracking — status, ETA, bachi doori, delivery partner */
+window.showTracking = async (id) => {
+  const box = document.getElementById('tracking-' + id);
+  if (!box) return;
+  box.innerHTML = '<div class="tracking-box">📍 Tracking load ho raha hai…</div>';
+  const order = (cache.orders || []).find(o => o.id === id) || {};
+  if (demoMode) {
+    box.innerHTML = `<div class="tracking-box">📍 <b>Demo mode tracking</b> — Status: <b>${esc(String(order.status || '').replaceAll('_', ' '))}</b>${partnerName(order) ? ` · Delivery partner: <b>${esc(partnerName(order))}</b>` : ''}${order.etaMinutes ? ` · ETA: <b>${order.etaMinutes} minute</b>` : ''}<br><span class="muted small">Backend chalne par yahan real tracking (ETA, bachi doori, location) aayegi.</span></div>`;
+    return;
+  }
+  try {
+    const t = await api(`/orders/${id}/tracking`);
+    const loc = t.currentLocation;
+    box.innerHTML = `<div class="tracking-box">📍 <b>${esc(t.message || 'Tracking')}</b>
+      <div class="order-meta" style="margin:8px 0 0">
+        <span>Status: <b>${esc(String(t.status || '').replaceAll('_', ' '))}</b></span>
+        ${t.etaMinutes !== null && t.etaMinutes !== undefined ? `<span>⏱️ ETA: <b>${t.etaMinutes} minute</b></span>` : ''}
+        ${t.remainingKm !== null && t.remainingKm !== undefined ? `<span>🛣️ Bachi doori: <b>${t.remainingKm} km</b></span>` : ''}
+        ${t.deliveryPartner ? `<span>🛵 Delivery partner: <b>${esc(t.deliveryPartner.name)}</b>${t.deliveryPartner.phone ? ' · ' + esc(t.deliveryPartner.phone) : ''}</span>` : ''}
+        ${t.supplier ? `<span>🏪 Partner dukaan (admin record): <b>${esc(t.supplier.name)}</b></span>` : ''}
+        ${loc ? `<span class="muted">Current location: ${Number(loc.latitude).toFixed(4)}, ${Number(loc.longitude).toFixed(4)}</span>` : ''}
+      </div></div>`;
+  } catch (e) {
+    box.innerHTML = `<div class="tracking-box">📍 Tracking nahi mila: ${esc(e.message)}</div>`;
+  }
+};
+
+window.respondQuote = (id) => {
+  const price = Number(document.getElementById('quotePrice-' + id)?.value);
+  if (!price || price <= 0) return toast('Sahi price likho (₹)');
+  mutateTry(
+    () => api(`/quotes/${id}/respond`, { method: 'PATCH', body: JSON.stringify({ price }) }),
+    () => {
+      local.quoteReply[id] = { supplierPrice: price, status: 'RESPONDED' };
+      const q = DEMO.quotes.find(x => x.id === id);
+      if (q) { q.supplierPrice = price; q.status = 'RESPONDED'; }
+    },
+    'Quote price bhej diya ✅: ' + inr(price));
+};
 
 window.setBookingStatus = (id, status) => mutateTry(
   () => api(`/services/bookings/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }),
@@ -524,9 +682,11 @@ window.addCoupon = () => {
   if (!code) return toast('Coupon code likho');
   if (!discountPercent || discountPercent < 1 || discountPercent > 100) return toast('Discount % 1 se 100 ke beech likho');
   const body = {
-    code, discountPercent,
+    code, discountPercent, type: 'PERCENT', value: discountPercent,
+    title: discountPercent + '% off',
     maxDiscount: $('#cpnMax').value === '' ? null : Number($('#cpnMax').value),
     minOrder: $('#cpnMin').value === '' ? 0 : Number($('#cpnMin').value),
+    minSubtotal: $('#cpnMin').value === '' ? 0 : Number($('#cpnMin').value),
     validTill: $('#cpnTill').value || null, active: true,
   };
   mutateTry(
@@ -543,17 +703,194 @@ window.addCoupon = () => {
 
 window.saveSettings = () => {
   apiBase = $('#setApi').value.trim().replace(/\/$/, ''); localStorage.setItem('splyzo_api', apiBase);
-  const body = { deliveryFee: Number($('#setFee').value), freeDeliveryAbove: Number($('#setFree').value), supportPhone: $('#setPhone').value, supportEmail: $('#setEmail').value };
+  const body = {
+    deliveryFee: Number($('#setFee').value), expressDeliveryFee: Number($('#setExpressFee').value),
+    scheduledDeliveryFee: Number($('#setScheduledFee').value), freeDeliveryAbove: Number($('#setFree').value),
+    storeOpenTime: $('#setOpen').value, storeCloseTime: $('#setClose').value, areaName: $('#setArea').value.trim(),
+    deliveryRadiusKm: Number($('#setRadius').value), storeName: $('#setStoreName').value.trim(),
+    supportPhone: $('#setPhone').value, supportEmail: $('#setEmail').value,
+  };
   mutate(() => api('/admin/settings', { method: 'PATCH', body: JSON.stringify(body) }), () => Object.assign(DEMO.settings, body), 'Settings save ho gayi ✅');
 };
 
-const titles = { dashboard: 'Dashboard', suppliers: 'Suppliers', customers: 'Customers', categories: 'Categories', products: 'Products', orders: 'Orders', bookings: 'Service Bookings', suggestions: 'Product Suggestions', offers: 'Offers / Coupons', quotes: 'Bulk Quotes', payments: 'Payments', settings: 'Settings' };
-async function render() {
-  $('#pageTitle').textContent = titles[page] || 'Dashboard';
-  document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('active', b.dataset.page === page));
-  $('#content').innerHTML = '<p class="muted">Load ho raha hai…</p>';
-  try { $('#content').innerHTML = await pages[page](); }
-  catch (e) { $('#content').innerHTML = `<div class="card">Error: ${esc(e.message)}</div>`; }
+const titles = { dashboard: 'Dashboard', suppliers: 'Store Partners', customers: 'Customers', categories: 'Categories', products: 'Products', orders: 'Orders', bookings: 'Service Bookings', suggestions: 'Product Suggestions', offers: 'Offers / Coupons', quotes: 'Bulk Quotes', payments: 'Payments', settings: 'Settings' };
+
+/* ============================================================
+   Live update — har 10 sec backend check, bina page refresh kiye
+   ------------------------------------------------------------
+   - Khula page Dashboard / Orders / Service Bookings / Bulk Quotes /
+     Product Suggestions ho to wahi page chup-chaap (bina "Load ho
+     raha hai" flash, scroll jagah par) dobara render hota hai.
+   - Chaaron list (orders/bookings/quotes/suggestions) har tick par
+     check hoti hain, taaki dusre page par hote hue bhi naya item
+     aaye to sidebar menu par count badge + toast dikhe. Us page par
+     jaane par nayi rows highlight hoti hain aur badge saaf ho jata hai.
+   - User kuch type/edit kar raha ho (field focus mein hai ya kuch
+     likha hua hai, jaise quote ka price) to page render NAHI hota —
+     sirf badge + toast badhta hai; typing khatam hote hi agle tick
+     par page update + highlight ho jata hai. Form wale baaki pages
+     (Settings, Suppliers, Offers, Categories, Products) kabhi
+     auto-render nahi hote, wahan bhi sirf badge/toast aata hai.
+   - Demo mode mein polling bilkul band (setDemo dekho).
+   - Backend beech mein band ho jaye to purana page waise ka waisa
+     rehta hai (demo data se nahi badalta), agle tick par phir try.
+   ============================================================ */
+const LIVE_SOURCES = {
+  orders: { paths: ['/admin/orders'], toast: '🧾 Naya order aaya' },
+  bookings: { paths: ['/services/bookings', '/admin/service-bookings'], toast: '🛠️ Nayi service booking aayi' },
+  quotes: { paths: ['/admin/quotes'], toast: '💬 Naya bulk quote aaya' },
+  suggestions: { paths: ['/admin/suggestions', '/suggestions'], toast: '💡 Nayi product suggestion aayi' },
+};
+const liveItemId = (x) => (x && x.id !== undefined && x.id !== null && x.id !== '') ? String(x.id) : null;
+
+function setLiveBadge(text) {
+  const el = $('#liveBadge');
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle('hidden', !text);
+}
+function updateNavBadge(key) {
+  const btn = document.querySelector(`#nav button[data-page="${key}"]`);
+  if (!btn) return;
+  const n = liveUnseen[key].size;
+  let badge = btn.querySelector('.nav-badge');
+  if (!n) { if (badge) badge.remove(); return; }
+  if (!badge) { badge = document.createElement('span'); badge.className = 'nav-badge'; btn.appendChild(badge); }
+  badge.textContent = n > 99 ? '99+' : String(n);
+}
+function highlightLiveRows(key, ids) {
+  if (!ids.size) return;
+  document.querySelectorAll('#content [data-live-id]').forEach(el => {
+    const v = el.dataset.liveId || '';
+    if (v.startsWith(key + ':') && ids.has(v.slice(key.length + 1))) el.classList.add('live-new');
+  });
+}
+/* Page render hone ke baad: nayi rows highlight karo, us page ka badge saaf
+   karo, aur dikhe hue ids ko "known" mein daal do (dobara toast na aaye) */
+function afterLiveRender() {
+  if (LIVE_SOURCES[page]) {
+    highlightLiveRows(page, liveUnseen[page]);
+    liveUnseen[page].clear();
+    updateNavBadge(page);
+    if (page === 'orders') liveHighlightedOnDashboard.clear();
+    if (!demoMode) { /* demo ids baseline mein gaye to live par jhoothe toast aayenge */
+      const ids = (cache[page] || []).map(liveItemId).filter(Boolean);
+      if (liveKnown[page] === null) liveKnown[page] = new Set(ids);
+      else ids.forEach(id => liveKnown[page].add(id));
+    }
+  } else if (page === 'dashboard') {
+    /* Recent orders mein naya order highlight karo, lekin Orders ka badge
+       tab tak rakho jab tak Orders page khud na khule */
+    const fresh = new Set([...liveUnseen.orders].filter(id => !liveHighlightedOnDashboard.has(id)));
+    highlightLiveRows('orders', fresh);
+    fresh.forEach(id => liveHighlightedOnDashboard.add(id));
+  }
+}
+/* User type/edit kar raha hai? Focus wala field, ya kuch likha hua field
+   (value uski shuru wali value se alag hai) — dono par render roko */
+function isEditingContent() {
+  const c = $('#content');
+  if (!c) return false;
+  const ae = document.activeElement;
+  if (ae && c.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return true;
+  return [...c.querySelectorAll('input, textarea, select')].some(el =>
+    el.type !== 'checkbox' && el.type !== 'radio' && String(el.value ?? '') !== String(el.defaultValue ?? ''));
+}
+async function fetchLiveList(key) {
+  for (const p of LIVE_SOURCES[key].paths) {
+    try { return asList(await api(p), [key]); } catch (e) { /* agla endpoint / agla tick */ }
+  }
+  return null; /* endpoint nahi mila ya backend band — is tick par chhodo */
+}
+async function liveTick(baselineOnly = false) {
+  if (demoMode || liveBusy || renderInFlight) return;
+  if (!baselineOnly && $('#appView').classList.contains('hidden')) return;
+  liveBusy = true;
+  try {
+    const results = {};
+    await Promise.all(Object.keys(LIVE_SOURCES).map(async (k) => { results[k] = await fetchLiveList(k); }));
+    if (demoMode) return;
+    const messages = [];
+    let anyLive = false;
+    for (const key of Object.keys(LIVE_SOURCES)) {
+      const list = results[key];
+      if (!list) continue;
+      anyLive = true;
+      const ids = list.map(liveItemId).filter(Boolean);
+      if (liveKnown[key] === null) { liveKnown[key] = new Set(ids); continue; } /* pehli baar: baseline, toast nahi */
+      const fresh = ids.filter(id => !liveKnown[key].has(id));
+      fresh.forEach(id => { liveKnown[key].add(id); liveUnseen[key].add(id); });
+      if (fresh.length && !baselineOnly) messages.push(LIVE_SOURCES[key].toast + (fresh.length > 1 ? ` (${fresh.length})` : ''));
+      updateNavBadge(key);
+    }
+    if (baselineOnly) return;
+    if (messages.length) toast('🔔 ' + messages.join(' · '), 5200);
+    if (!anyLive) { setLiveBadge('⚠️ Backend se connect nahi ho raha — live update phir try karega'); return; }
+    /* Sirf live pages auto-render hote hain; baaki (form wale) pages par
+       sirf upar wala badge/toast — user ka kaam nahi bigadta */
+    if (page !== 'dashboard' && !LIVE_SOURCES[page]) { setLiveBadge('🔄 Live update ON · har 10 sec'); return; }
+    if (isEditingContent()) { setLiveBadge('⏸️ Live update ruka hai — typing/edit chal raha hai'); return; }
+    if (page !== 'dashboard' && !results[page]) return; /* is page ka endpoint fail — purana page rakho */
+    setLiveBadge('🔄 Live update ON · har 10 sec');
+    await render({ silent: true });
+  } finally { liveBusy = false; }
+}
+function startLivePolling() {
+  if (liveTimer || demoMode) return;
+  setLiveBadge('🔄 Live update ON · har 10 sec');
+  liveTick(true); /* baseline: jo pehle se hai us par toast/badge nahi */
+  liveTimer = setInterval(() => liveTick(false), 10000);
+}
+function stopLivePolling() {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+  setLiveBadge('');
+  Object.keys(liveUnseen).forEach(k => { liveUnseen[k].clear(); updateNavBadge(k); });
+  liveHighlightedOnDashboard.clear();
+}
+
+async function render(opts = {}) {
+  const silent = !!opts.silent;
+  if (renderInFlight) {
+    if (silent) return; /* manual render chal raha hai — ye tick chhodo */
+    try { await renderInFlight; } catch (e) { /* phir apna render karo */ }
+    return render(opts);
+  }
+  const run = (async () => {
+    const startPage = page;
+    if (!silent) {
+      $('#pageTitle').textContent = titles[page] || 'Dashboard';
+      document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('active', b.dataset.page === page));
+      $('#content').innerHTML = '<p class="muted">Load ho raha hai…</p>';
+    }
+    pageSources = [];
+    liveSilentRender = silent;
+    try {
+      const html = await pages[startPage]();
+      if (page !== startPage) return; /* beech mein page badal gaya — purana result phenko */
+      /* Page ke upar saaf chip: data live backend se hai ya demo/local se */
+      const demoParts = [...new Set(pageSources.filter(x => !x.live).map(x => SOURCE_LABELS[x.key] || x.key))];
+      const chip = demoMode
+        ? '<div><span class="source-note demo">⚠️ Demo mode — ye page demo data se hai, real backend data nahi hai</span></div>'
+        : demoParts.length
+          ? `<div><span class="source-note demo">⚠️ Kuch hissa demo/local data se hai: ${esc(demoParts.join(', '))} (backend endpoint nahi mila) — baaki live hai</span></div>`
+          : '<div><span class="source-note live">● Live backend data</span></div>';
+      /* Silent refresh mein scroll jagah aur khula tracking box bacha kar rakho */
+      const scrollY = silent ? window.scrollY : 0;
+      const openTracking = {};
+      if (silent) document.querySelectorAll('#content [id^="tracking-"]').forEach(el => { if (el.innerHTML) openTracking[el.id] = el.innerHTML; });
+      $('#content').innerHTML = chip + html;
+      if (silent) {
+        Object.entries(openTracking).forEach(([id, boxHtml]) => { const el = document.getElementById(id); if (el) el.innerHTML = boxHtml; });
+        window.scrollTo(0, scrollY);
+      }
+      afterLiveRender();
+    } catch (e) {
+      if (!silent && page === startPage) $('#content').innerHTML = `<div class="card">Error: ${esc(e.message)}</div>`;
+      /* silent fail: purana page waise ka waisa, agle tick par phir try */
+    } finally { liveSilentRender = false; }
+  })();
+  renderInFlight = run;
+  try { await run; } finally { if (renderInFlight === run) renderInFlight = null; }
 }
 document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => { page = b.dataset.page; $('#sidebar').classList.remove('open'); render(); }));
 $('#menuBtn').addEventListener('click', () => $('#sidebar').classList.toggle('open'));
@@ -562,6 +899,8 @@ $('#logoutBtn').addEventListener('click', () => { localStorage.removeItem('splyz
 async function login() {
   apiBase = $('#loginApi').value.trim().replace(/\/$/, ''); localStorage.setItem('splyzo_api', apiBase);
   const phone = $('#loginPhone').value.trim(), otp = $('#loginOtp').value.trim();
+  if (!/^\d{10}$/.test(phone)) { $('#loginMsg').textContent = '❌ Mobile number 10 digit ka likho'; return; }
+  $('#loginBtn').disabled = true;
   $('#loginMsg').textContent = 'Login ho raha hai…';
   try {
     const data = await api('/auth/verify-otp', { method: 'POST', body: JSON.stringify({ phone, otp, role: 'admin' }) });
@@ -569,13 +908,44 @@ async function login() {
     $('#adminName').textContent = data.user.name + ' (' + data.user.phone + ')';
     setDemo(false);
   } catch (e) {
-    if (otp !== '123456') { $('#loginMsg').textContent = '❌ ' + e.message; return; }
+    $('#loginBtn').disabled = false;
+    if (e.status) {
+      /* Backend chal raha hai lekin login fail (galat OTP waghera) — demo mein mat ghuso */
+      $('#loginMsg').textContent = '❌ ' + e.message;
+      return;
+    }
+    /* Backend band hai: demo OTP se Demo mode mein kholo, saaf banner ke saath */
+    if (otp !== '123456') {
+      $('#loginMsg').textContent = '❌ Backend se connect nahi hua. Demo mode ke liye OTP 123456 use karo, ya backend chalao (cd backend && npm start).';
+      return;
+    }
     $('#adminName').textContent = 'Splyzo Admin (demo)';
     setDemo(true);
   }
+  $('#loginBtn').disabled = false;
   $('#loginView').classList.add('hidden'); $('#appView').classList.remove('hidden');
   render();
 }
 $('#loginBtn').addEventListener('click', login);
 $('#loginApi').value = apiBase;
-if (token) { $('#loginView').classList.add('hidden'); $('#appView').classList.remove('hidden'); setDemo(false); render(); }
+/* Pehle se login hai to token backend se verify karo; backend band ho to Demo mode banner */
+(async () => {
+  if (!token) return;
+  $('#loginView').classList.add('hidden'); $('#appView').classList.remove('hidden');
+  try {
+    const me = await api('/me');
+    $('#adminName').textContent = me.name + ' (' + me.phone + ')';
+    setDemo(false);
+  } catch (e) {
+    if (e.status === 401 || e.status === 403) {
+      /* Token purana/galat — wapas login screen */
+      localStorage.removeItem('splyzo_admin_token'); token = '';
+      $('#appView').classList.add('hidden'); $('#loginView').classList.remove('hidden');
+      $('#loginMsg').textContent = 'Session khatam ho gaya — dobara login karo.';
+      return;
+    }
+    $('#adminName').textContent = 'Splyzo Admin (demo)';
+    setDemo(true);
+  }
+  render();
+})();
